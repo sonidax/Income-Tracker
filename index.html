@@ -1085,8 +1085,19 @@ document.addEventListener('change', e => {
 });
 
 // --- Supabase Cloud Auth (Syncs across laptop, phone & any browser) ---
+function toAuthEmail(raw) {
+  const s = (raw || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s.includes('@')) return s;
+  const clean = s.replace(/[^a-z0-9._-]/g, '');
+  return clean ? clean + '@strata.app' : '';
+}
+function displayUser(email) {
+  if (!email) return '';
+  return email.endsWith('@strata.app') ? email.slice(0, -11) : email;
+}
 function currentUser() {
-  return activeUserEmail || '';
+  return displayUser(activeUserEmail);
 }
 async function doLogout() {
   if (sb) {
@@ -1103,7 +1114,7 @@ async function doLogout() {
 async function enterApp(session, fallbackBiz = '') {
   activeSession = session;
   activeUserId = session.user.id;
-  activeUserEmail = session.user.email || '';
+  activeUserEmail = displayUser(session.user.email || '');
   $('#authGate').hidden = true;
   $('#appShell').hidden = false;
   $('#main').innerHTML = '<div class="emptybox" style="padding:80px 10px">Loading your cloud workspace…</div>';
@@ -1127,7 +1138,7 @@ function renderAuth(mode) {
         '<button type="button" id="tabSignUp" class="' + (tab === 'signup' ? 'on' : '') + '">Create account</button>' +
       '</div>' +
       '<form class="auth-form" id="authForm">' +
-        '<label>Email<input type="email" name="email" required autocomplete="email" placeholder="you@example.com"></label>' +
+        '<label>Username or Email<input type="text" name="email" required autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="e.g. dax or you@example.com"></label>' +
         '<label>Password<div class="pw-wrap"><input id="authPw" type="password" name="pw" required minlength="6" autocomplete="' + (tab === 'signup' ? 'new-password' : 'current-password') + '" placeholder="At least 6 characters"><button type="button" class="pw-eye" id="pwToggle" aria-label="Show password">' + ic('eye', 16) + '</button></div></label>' +
         (tab === 'signup'
           ? '<label>Confirm Password<input type="password" name="pw2" required minlength="6" autocomplete="new-password" placeholder="Re-enter password"></label>' +
@@ -1137,7 +1148,7 @@ function renderAuth(mode) {
         '<div class="error" id="authErr" role="alert"></div>' +
         '<button type="submit" id="authSubmit" class="btn primary" style="width:100%;min-height:45px">' + (tab === 'signup' ? 'Create account &amp; enter' : 'Sign in') + '</button>' +
       '</form>' +
-      '<div class="auth-note">Powered by Supabase Cloud Auth · Your data syncs securely across laptop &amp; phone.</div>' +
+      '<div class="auth-note">Powered by Supabase Cloud Auth · Use a username or real email.<br>Your data syncs securely across laptop &amp; phone.</div>' +
     '</div>';
 
   $('#tabSignIn').onclick = () => renderAuth('signin');
@@ -1151,11 +1162,14 @@ function renderAuth(mode) {
     e.preventDefault();
     const err = $('#authErr');
     const submitBtn = $('#authSubmit');
+    err.style.color = 'var(--red)';
     err.textContent = '';
     if (!sb) { err.textContent = 'Supabase failed to load. Check your internet connection.'; return; }
     const fd = Object.fromEntries(new FormData(e.currentTarget));
-    const email = (fd.email || '').trim().toLowerCase();
+    const rawUser = (fd.email || '').trim();
+    const email = toAuthEmail(rawUser);
     const pw = fd.pw || '';
+    if (!email) { err.textContent = 'Please enter a valid username or email.'; return; }
     if (tab === 'signup') {
       if (pw.length < 6) { err.textContent = 'Password must be at least 6 characters.'; return; }
       if (pw !== fd.pw2) { err.textContent = 'Passwords do not match.'; return; }
@@ -1169,13 +1183,21 @@ function renderAuth(mode) {
         await enterApp(data.session, biz);
       } else {
         err.style.color = 'var(--lime)';
-        err.textContent = 'Account created! Check your email inbox to confirm, then sign in.';
+        err.textContent = rawUser.includes('@')
+          ? 'Account created! Check your email inbox to confirm, then sign in.'
+          : 'Account created, but "Confirm email" is still ON in Supabase Auth settings. Turn it OFF to log in with a username.';
       }
     } else {
       submitBtn.disabled = true; submitBtn.textContent = 'Signing in…';
       const { data, error } = await sb.auth.signInWithPassword({ email, password: pw });
       submitBtn.disabled = false; submitBtn.textContent = 'Sign in';
-      if (error) { err.textContent = error.message || 'Invalid email or password.'; return; }
+      if (error) {
+        const msg = error.message || '';
+        err.textContent = msg.toLowerCase().includes('email not confirmed')
+          ? 'Turn OFF "Confirm email" in Supabase Authentication settings, or confirm your email first.'
+          : (msg.toLowerCase().includes('invalid') ? 'Invalid username/email or password. New here? Tap "Create account".' : msg);
+        return;
+      }
       toast('Signed in');
       await enterApp(data.session);
     }
