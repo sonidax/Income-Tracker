@@ -996,8 +996,19 @@ async function hashPw(str) {
 function getAuth() {
   try { return JSON.parse(localStorage.getItem(AUTH_KEY) || 'null'); } catch { return null; }
 }
-function setAuth(user, hash) {
-  try { localStorage.setItem(AUTH_KEY, JSON.stringify({ user, hash })); } catch {}
+function setAuth(user, hash, recoveryHash = '') {
+  try {
+    const prev = getAuth();
+    const rec = recoveryHash || (prev && prev.recoveryHash) || '';
+    localStorage.setItem(AUTH_KEY, JSON.stringify({ user, hash, recoveryHash: rec }));
+  } catch {}
+}
+function resetAuthOnly() {
+  try {
+    localStorage.removeItem(AUTH_KEY);
+    localStorage.removeItem(SESSION_KEY);
+    sessionStorage.removeItem(SESSION_KEY);
+  } catch {}
 }
 function isLoggedIn() {
   try { return !!(sessionStorage.getItem(SESSION_KEY) || localStorage.getItem(SESSION_KEY)); } catch { return false; }
@@ -1039,20 +1050,23 @@ function renderAuth() {
         '<small>' + (isSetup ? 'Create a username and password to protect your income tracker.' : 'Sign in to access your Vertex 360 Studio dashboard.') + '</small>' +
       '</div>' +
       '<form class="auth-form" id="authForm">' +
-        '<label>Username or Email<input type="text" name="user" required autocomplete="username" placeholder="e.g. admin@vertex360.com" value="' + esc(auth ? '' : '') + '"></label>' +
+        '<label>Username or Email<input type="text" name="user" required autocomplete="username" placeholder="e.g. admin@vertex360.com" value=""></label>' +
         '<label>Password<div class="pw-wrap"><input id="authPw" type="password" name="pw" required minlength="4" autocomplete="' + (isSetup ? 'new-password' : 'current-password') + '" placeholder="Enter password"><button type="button" class="pw-eye" id="pwToggle" aria-label="Show password">' + ic('eye', 16) + '</button></div></label>' +
-        (isSetup ? '<label>Confirm Password<input type="password" name="pw2" required minlength="4" autocomplete="new-password" placeholder="Re-enter password"></label>' : '') +
-        '<label class="auth-check"><input type="checkbox" name="remember" checked> Keep me signed in on this device</label>' +
+        (isSetup ? '<label>Confirm Password<input type="password" name="pw2" required minlength="4" autocomplete="new-password" placeholder="Re-enter password"></label><label>Recovery PIN / Phrase (for forgot password)<input type="text" name="rec" maxlength="60" placeholder="e.g. your secret word or 4-digit PIN"></label>' : '') +
+        '<div class="spread wrap" style="gap:8px"><label class="auth-check"><input type="checkbox" name="remember" checked> Keep me signed in</label>' +
+          (isSetup ? '' : '<button type="button" class="link" id="forgotBtn" style="font-size:12.5px">Forgot password?</button>') +
+        '</div>' +
         '<div class="error" id="authErr" role="alert"></div>' +
         '<button type="submit" class="btn primary" style="width:100%;min-height:45px">' + (isSetup ? 'Create account &amp; enter' : 'Sign in') + '</button>' +
       '</form>' +
-      '<div class="auth-note">Static browser lock · Password is SHA-256 hashed locally.<br>For real cloud login across devices, connect Firebase or Supabase Auth when deploying.</div>' +
+      '<div class="auth-note">Local browser login · Your income data stays saved separately on this device.</div>' +
     '</div>';
 
   $('#pwToggle').onclick = () => {
     const inp = $('#authPw');
     inp.type = inp.type === 'password' ? 'text' : 'password';
   };
+  if ($('#forgotBtn')) $('#forgotBtn').onclick = renderForgot;
   $('#authForm').onsubmit = async e => {
     e.preventDefault();
     const fd = Object.fromEntries(new FormData(e.currentTarget));
@@ -1064,7 +1078,9 @@ function renderAuth() {
       if (pw.length < 4) { err.textContent = 'Password must be at least 4 characters.'; return; }
       if (pw !== fd.pw2) { err.textContent = 'Passwords do not match.'; return; }
       const h = await hashPw(pw);
-      setAuth(user, h);
+      const recRaw = (fd.rec || '').trim().toLowerCase();
+      const rh = recRaw ? await hashPw('rec:' + recRaw) : '';
+      setAuth(user, h, rh);
       setSession(user, !!fd.remember);
       toast('Account created');
       enterApp();
@@ -1079,6 +1095,59 @@ function renderAuth() {
       enterApp();
     }
   };
+}
+function renderForgot() {
+  const auth = getAuth();
+  const hasRec = !!(auth && auth.recoveryHash);
+  const gate = $('#authGate');
+  gate.hidden = false;
+  gate.innerHTML =
+    '<div class="auth-card">' +
+      '<div class="auth-head">' +
+        LOGO +
+        '<h1>Reset login</h1>' +
+        '<small>' + (hasRec ? 'Use your recovery PIN/phrase to set a new password.' : 'No recovery PIN was saved for this login. You can reset your login below — all your income data stays safe.') + '</small>' +
+      '</div>' +
+      (hasRec ?
+        '<form class="auth-form" id="recForm">' +
+          '<label>Recovery PIN / Phrase<input type="text" name="rec" required placeholder="Enter your recovery word or PIN"></label>' +
+          '<label>New Password<input type="password" name="n1" required minlength="4" autocomplete="new-password" placeholder="New password"></label>' +
+          '<label>Confirm New Password<input type="password" name="n2" required minlength="4" autocomplete="new-password" placeholder="Confirm new password"></label>' +
+          '<div class="error" id="recErr" role="alert"></div>' +
+          '<button type="submit" class="btn primary" style="width:100%;min-height:44px">Reset password</button>' +
+        '</form>'
+        : '') +
+      '<div style="display:grid;gap:10px;border-top:1px solid var(--line);padding-top:14px">' +
+        '<small style="text-align:center">Forgot everything? Reset only your login (income entries are NOT deleted).</small>' +
+        '<button type="button" class="btn danger" id="resetLoginBtn" style="width:100%">Reset login &amp; create new password</button>' +
+        '<button type="button" class="btn outline" id="backLoginBtn" style="width:100%">Back to sign in</button>' +
+      '</div>' +
+    '</div>';
+
+  $('#backLoginBtn').onclick = renderAuth;
+  $('#resetLoginBtn').onclick = () => {
+    resetAuthOnly();
+    toast('Login reset — create a new password');
+    renderAuth();
+  };
+  if ($('#recForm')) {
+    $('#recForm').onsubmit = async e => {
+      e.preventDefault();
+      const fd = Object.fromEntries(new FormData(e.currentTarget));
+      const err = $('#recErr');
+      const recRaw = (fd.rec || '').trim().toLowerCase();
+      if (!recRaw || (await hashPw('rec:' + recRaw)) !== auth.recoveryHash) {
+        err.textContent = 'Incorrect recovery PIN or phrase.';
+        return;
+      }
+      if ((fd.n1 || '').length < 4) { err.textContent = 'Password must be at least 4 characters.'; return; }
+      if (fd.n1 !== fd.n2) { err.textContent = 'Passwords do not match.'; return; }
+      setAuth(auth.user, await hashPw(fd.n1), auth.recoveryHash);
+      setSession(auth.user, true);
+      toast('Password reset');
+      enterApp();
+    };
+  }
 }
 function openChangePw() {
   openModal('Change Login Password',
