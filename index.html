@@ -327,6 +327,7 @@ dialog::backdrop{background:#030604bc;backdrop-filter:blur(5px)}
   "version": "strata-clean-v2"
 }</script>
 
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
 <script id="strataEngine">
 'use strict';
 const $ = s => document.querySelector(s);
@@ -340,37 +341,77 @@ const NOTE_TAGS = ['project','client','retainer','bonus','other'];
 const PALETTE = ['#cef581','#79d7b8','#f2c581','#c0abee','#80b5df','#fb9895','#e5a8cf','#97bb7f'];
 
 const SEED = JSON.parse($('#seed').textContent);
-const USERS_KEY = 'strata.users.v1';
-const LEGACY_AUTH_KEY = 'strata.auth.v1';
+const SUPABASE_URL = 'https://jqkqdhbgtqtokvmkftqx.supabase.co';
+const SUPABASE_KEY = 'sb_publishable_RABbQzwdSF9Ee2_rqWryow_9vpzLQKJ';
+const sb = (window.supabase && window.supabase.createClient) ? window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY) : null;
+
 const LEGACY_STORE_KEY = 'strata.vertex360.clean.v2';
-const SESSION_KEY = 'strata.session.v1';
-let activeUserKey = '';
+let activeSession = null;
+let activeUserId = '';
+let activeUserEmail = '';
+let syncState = 'Synced';
 let db = cloneObj(SEED);
 let stored = true;
 
-function dataKeyFor(uKey) { return 'strata.data.' + uKey; }
+function cacheKeyFor(uidStr) { return 'strata.cache.' + uidStr; }
 function bizLabel() { return (db.bizLabel || 'Business / Total').trim(); }
 function mineLabel() { return (db.mineLabel || 'My Income').trim(); }
-function loadUserDb(uKey) {
-  db = cloneObj(SEED);
+function findLegacyLocalData() {
   try {
-    let saved = localStorage.getItem(dataKeyFor(uKey));
-    if (!saved) {
-      const legacy = localStorage.getItem(LEGACY_STORE_KEY);
-      if (legacy) {
-        saved = legacy;
-        localStorage.setItem(dataKeyFor(uKey), legacy);
+    const leg = localStorage.getItem(LEGACY_STORE_KEY);
+    if (leg) {
+      const p = JSON.parse(leg);
+      if (p && Array.isArray(p.rows) && p.rows.length) return p;
+    }
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith('strata.data.')) {
+        const p = JSON.parse(localStorage.getItem(k) || 'null');
+        if (p && Array.isArray(p.rows) && p.rows.length) return p;
       }
     }
-    if (saved) {
-      const parsed = JSON.parse(saved);
-      if (parsed && Array.isArray(parsed.rows)) db = parsed;
+  } catch {}
+  return null;
+}
+async function loadCloudDb(userId, email, fallbackBiz) {
+  db = cloneObj(SEED);
+  if (fallbackBiz) db.bizLabel = fallbackBiz;
+  if (!db.bizLabel) db.bizLabel = 'Business / Total';
+  if (!db.mineLabel) db.mineLabel = 'My Income';
+  try {
+    const cached = localStorage.getItem(cacheKeyFor(userId));
+    if (cached) {
+      const p = JSON.parse(cached);
+      if (p && Array.isArray(p.rows)) db = p;
     }
-    if (!db.bizLabel) db.bizLabel = 'Business / Total';
-    if (!db.mineLabel) db.mineLabel = 'My Income';
-    localStorage.setItem(dataKeyFor(uKey), JSON.stringify(db));
+  } catch {}
+  if (!sb) { syncState = 'Offline (local)'; year = db.year || 2026; return; }
+  try {
+    syncState = 'Syncing…';
+    const { data, error } = await sb.from('user_workspaces').select('data').eq('user_id', userId).maybeSingle();
+    if (error) throw error;
+    if (data && data.data && Array.isArray(data.data.rows)) {
+      db = data.data;
+      if (!db.bizLabel) db.bizLabel = 'Business / Total';
+      if (!db.mineLabel) db.mineLabel = 'My Income';
+      syncState = 'Synced to cloud';
+    } else {
+      const legacy = findLegacyLocalData();
+      if (legacy) {
+        db = legacy;
+        if (!db.bizLabel) db.bizLabel = fallbackBiz || 'Business / Total';
+        if (!db.mineLabel) db.mineLabel = 'My Income';
+      }
+      await sb.from('user_workspaces').upsert({ user_id: userId, data: db, updated_at: new Date().toISOString() });
+      syncState = legacy ? 'Migrated & synced' : 'Synced to cloud';
+    }
+    try { localStorage.setItem(cacheKeyFor(userId), JSON.stringify(db)); } catch {}
     stored = true;
-  } catch (e) { stored = false; }
+  } catch (err) {
+    console.warn('Supabase load error:', err);
+    syncState = 'Sync pending (run SQL setup)';
+    stored = true;
+  }
   year = db.year || 2026;
 }
 
@@ -418,10 +459,32 @@ function toast(msg) {
 }
 function persist() {
   db.year = year;
-  if (!activeUserKey) return;
-  try { localStorage.setItem(dataKeyFor(activeUserKey), JSON.stringify(db)); stored = true; }
+  if (!activeUserId) return;
+  try { localStorage.setItem(cacheKeyFor(activeUserId), JSON.stringify(db)); stored = true; }
   catch { stored = false; }
   $('#notice').hidden = stored;
+  if (sb) {
+    syncState = 'Saving…';
+    updateFooter();
+    sb.from('user_workspaces')
+      .upsert({ user_id: activeUserId, data: db, updated_at: new Date().toISOString() })
+      .then(({ error }) => {
+        if (error) {
+          console.warn('Supabase save error:', error);
+          syncState = 'Local only (check DB setup)';
+        } else {
+          syncState = 'Synced to cloud';
+        }
+        updateFooter();
+      });
+  }
+}
+function updateFooter() {
+  const ft = $('#footer');
+  if (!ft) return;
+  ft.innerHTML =
+    '<span class="row">' + ic('lock', 14) + esc(syncState) + ' · ' + esc(activeUserEmail || 'User') + '</span>' +
+    btn('export', 'Save or export ' + ic('export', 14), 'link');
 }
 function getPlan(y = year) {
   return (db.plans && db.plans[y]) || { vAnnual: 100000, vMonthly: 10000, mAnnual: 50000, mMonthly: 5000 };
@@ -525,9 +588,7 @@ function drawTop() {
       btn('logout', ic('logout', 15) + '<span class="logout-txt">Log out</span>', 'logout-btn', 'aria-label="Log out"') +
     '</div>';
 
-  $('#footer').innerHTML =
-    '<span class="row">' + ic('lock', 14) + (stored ? 'Saved privately in this browser · ' + esc(currentUser() || 'Local') : 'Session only — save an updated HTML copy') + '</span>' +
-    btn('export', 'Save or export ' + ic('export', 14), 'link');
+  updateFooter();
   $('#notice').hidden = stored;
 }
 
@@ -1023,103 +1084,60 @@ document.addEventListener('change', e => {
   }
 });
 
-// --- Multi-User Auth (Sign In / Sign Up / Forgot Password / Logout) ---
-async function hashPw(str) {
-  const txt = 'strata:' + str;
-  if (window.crypto && crypto.subtle) {
-    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(txt));
-    return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
-  }
-  let h = 5381;
-  for (let i = 0; i < txt.length; i++) h = ((h << 5) + h) ^ txt.charCodeAt(i);
-  return 'fb-' + (h >>> 0).toString(16);
-}
-function getUsers() {
-  let users = {};
-  try { users = JSON.parse(localStorage.getItem(USERS_KEY) || '{}') || {}; } catch {}
-  try {
-    const leg = JSON.parse(localStorage.getItem(LEGACY_AUTH_KEY) || 'null');
-    if (leg && leg.user && !Object.keys(users).length) {
-      const k = leg.user.trim().toLowerCase();
-      users[k] = { user: leg.user, hash: leg.hash, recoveryHash: leg.recoveryHash || '' };
-      localStorage.setItem(USERS_KEY, JSON.stringify(users));
-    }
-  } catch {}
-  return users;
-}
-function saveUsers(users) {
-  try { localStorage.setItem(USERS_KEY, JSON.stringify(users)); } catch {}
-}
-function getSessionUser() {
-  try { return sessionStorage.getItem(SESSION_KEY) || localStorage.getItem(SESSION_KEY) || ''; } catch { return ''; }
-}
-function isLoggedIn() {
-  const u = getSessionUser();
-  if (!u) return false;
-  const users = getUsers();
-  return !!users[u.trim().toLowerCase()];
-}
+// --- Supabase Cloud Auth (Syncs across laptop, phone & any browser) ---
 function currentUser() {
-  const u = getSessionUser();
-  const users = getUsers();
-  const rec = users[u.trim().toLowerCase()];
-  return rec ? rec.user : u;
+  return activeUserEmail || '';
 }
-function setSession(user, remember) {
-  try {
-    sessionStorage.setItem(SESSION_KEY, user);
-    if (remember) localStorage.setItem(SESSION_KEY, user);
-    else localStorage.removeItem(SESSION_KEY);
-  } catch {}
-}
-function doLogout() {
-  try { sessionStorage.removeItem(SESSION_KEY); localStorage.removeItem(SESSION_KEY); } catch {}
-  activeUserKey = '';
+async function doLogout() {
+  if (sb) {
+    try { await sb.auth.signOut(); } catch {}
+  }
+  activeSession = null;
+  activeUserId = '';
+  activeUserEmail = '';
   if (modal.open) modal.close();
   $('#appShell').hidden = true;
   renderAuth('signin');
   toast('Logged out');
 }
-function enterApp(userDisplay) {
-  activeUserKey = (userDisplay || currentUser()).trim().toLowerCase();
-  loadUserDb(activeUserKey);
+async function enterApp(session, fallbackBiz = '') {
+  activeSession = session;
+  activeUserId = session.user.id;
+  activeUserEmail = session.user.email || '';
   $('#authGate').hidden = true;
   $('#appShell').hidden = false;
+  $('#main').innerHTML = '<div class="emptybox" style="padding:80px 10px">Loading your cloud workspace…</div>';
+  await loadCloudDb(activeUserId, activeUserEmail, fallbackBiz);
   draw();
 }
 function renderAuth(mode) {
-  const users = getUsers();
-  const hasAny = Object.keys(users).length > 0;
-  let tab = mode || (hasAny ? 'signin' : 'signup');
+  let tab = mode || 'signin';
   const gate = $('#authGate');
   gate.hidden = false;
   gate.innerHTML =
     '<div class="auth-card">' +
       '<div class="auth-head">' +
         LOGO +
-        '<div><b style="font-size:20px;letter-spacing:3.2px">STRATA</b><div style="font-size:10px;letter-spacing:1.4px;text-transform:uppercase;color:var(--mint);margin-top:2px">Personal Income Tracker</div></div>' +
+        '<div><b style="font-size:20px;letter-spacing:3.2px">STRATA</b><div style="font-size:10px;letter-spacing:1.4px;text-transform:uppercase;color:var(--mint);margin-top:2px">Cloud Income Tracker</div></div>' +
         '<h1>' + (tab === 'signup' ? 'Create account' : 'Welcome back') + '</h1>' +
-        '<small>' + (tab === 'signup' ? 'Set up your own private income workspace.' : 'Sign in to open your income dashboard.') + '</small>' +
+        '<small>' + (tab === 'signup' ? 'Create a cloud account that works on your laptop &amp; phone.' : 'Sign in to sync your income across all devices.') + '</small>' +
       '</div>' +
       '<div class="auth-switch">' +
         '<button type="button" id="tabSignIn" class="' + (tab === 'signin' ? 'on' : '') + '">Sign in</button>' +
         '<button type="button" id="tabSignUp" class="' + (tab === 'signup' ? 'on' : '') + '">Create account</button>' +
       '</div>' +
       '<form class="auth-form" id="authForm">' +
-        '<label>Username or Email<input type="text" name="user" required autocomplete="username" placeholder="e.g. you@example.com"></label>' +
-        '<label>Password<div class="pw-wrap"><input id="authPw" type="password" name="pw" required minlength="4" autocomplete="' + (tab === 'signup' ? 'new-password' : 'current-password') + '" placeholder="Enter password"><button type="button" class="pw-eye" id="pwToggle" aria-label="Show password">' + ic('eye', 16) + '</button></div></label>' +
+        '<label>Email<input type="email" name="email" required autocomplete="email" placeholder="you@example.com"></label>' +
+        '<label>Password<div class="pw-wrap"><input id="authPw" type="password" name="pw" required minlength="6" autocomplete="' + (tab === 'signup' ? 'new-password' : 'current-password') + '" placeholder="At least 6 characters"><button type="button" class="pw-eye" id="pwToggle" aria-label="Show password">' + ic('eye', 16) + '</button></div></label>' +
         (tab === 'signup'
-          ? '<label>Confirm Password<input type="password" name="pw2" required minlength="4" autocomplete="new-password" placeholder="Re-enter password"></label>' +
-            '<label>Workspace / Business Name<input type="text" name="biz" maxlength="32" placeholder="e.g. Freelance, My Studio (optional)"></label>' +
-            '<label>Recovery PIN / Phrase (for forgot password)<input type="text" name="rec" maxlength="60" placeholder="e.g. secret word or 4-digit PIN"></label>'
+          ? '<label>Confirm Password<input type="password" name="pw2" required minlength="6" autocomplete="new-password" placeholder="Re-enter password"></label>' +
+            '<label>Workspace / Business Name<input type="text" name="biz" maxlength="32" placeholder="e.g. Freelance, My Studio (optional)"></label>'
           : '') +
-        '<div class="spread wrap" style="gap:8px"><label class="auth-check"><input type="checkbox" name="remember" checked> Keep me signed in</label>' +
-          (tab === 'signin' ? '<button type="button" class="link" id="forgotBtn" style="font-size:12.5px">Forgot password?</button>' : '') +
-        '</div>' +
+        (tab === 'signin' ? '<div class="spread" style="justify-content:flex-end"><button type="button" class="link" id="forgotBtn" style="font-size:12.5px">Forgot password?</button></div>' : '') +
         '<div class="error" id="authErr" role="alert"></div>' +
-        '<button type="submit" class="btn primary" style="width:100%;min-height:45px">' + (tab === 'signup' ? 'Create account &amp; enter' : 'Sign in') + '</button>' +
+        '<button type="submit" id="authSubmit" class="btn primary" style="width:100%;min-height:45px">' + (tab === 'signup' ? 'Create account &amp; enter' : 'Sign in') + '</button>' +
       '</form>' +
-      '<div class="auth-note">Each user gets a separate, private workspace stored in this browser.</div>' +
+      '<div class="auth-note">Powered by Supabase Cloud Auth · Your data syncs securely across laptop &amp; phone.</div>' +
     '</div>';
 
   $('#tabSignIn').onclick = () => renderAuth('signin');
@@ -1131,39 +1149,35 @@ function renderAuth(mode) {
   if ($('#forgotBtn')) $('#forgotBtn').onclick = renderForgot;
   $('#authForm').onsubmit = async e => {
     e.preventDefault();
-    const fd = Object.fromEntries(new FormData(e.currentTarget));
-    const user = (fd.user || '').trim();
-    const uKey = user.toLowerCase();
-    const pw = fd.pw || '';
     const err = $('#authErr');
-    const all = getUsers();
-    if (!user) { err.textContent = 'Please enter a username or email.'; return; }
+    const submitBtn = $('#authSubmit');
+    err.textContent = '';
+    if (!sb) { err.textContent = 'Supabase failed to load. Check your internet connection.'; return; }
+    const fd = Object.fromEntries(new FormData(e.currentTarget));
+    const email = (fd.email || '').trim().toLowerCase();
+    const pw = fd.pw || '';
     if (tab === 'signup') {
-      if (all[uKey]) { err.textContent = 'This username already exists. Switch to Sign in.'; return; }
-      if (pw.length < 4) { err.textContent = 'Password must be at least 4 characters.'; return; }
+      if (pw.length < 6) { err.textContent = 'Password must be at least 6 characters.'; return; }
       if (pw !== fd.pw2) { err.textContent = 'Passwords do not match.'; return; }
-      const h = await hashPw(pw);
-      const recRaw = (fd.rec || '').trim().toLowerCase();
-      const rh = recRaw ? await hashPw('rec:' + recRaw) : '';
-      all[uKey] = { user, hash: h, recoveryHash: rh };
-      saveUsers(all);
-      const fresh = cloneObj(SEED);
-      fresh.bizLabel = (fd.biz || '').trim() || 'Business / Total';
-      fresh.mineLabel = 'My Income';
-      try { localStorage.setItem(dataKeyFor(uKey), JSON.stringify(fresh)); } catch {}
-      setSession(user, !!fd.remember);
-      toast('Account created');
-      enterApp(user);
-    } else {
-      const rec = all[uKey];
-      const h = await hashPw(pw);
-      if (!rec || h !== rec.hash) {
-        err.textContent = 'Invalid username or password.';
-        return;
+      submitBtn.disabled = true; submitBtn.textContent = 'Creating account…';
+      const biz = (fd.biz || '').trim();
+      const { data, error } = await sb.auth.signUp({ email, password: pw });
+      submitBtn.disabled = false; submitBtn.textContent = 'Create account & enter';
+      if (error) { err.textContent = error.message; return; }
+      if (data && data.session) {
+        toast('Account created & synced!');
+        await enterApp(data.session, biz);
+      } else {
+        err.style.color = 'var(--lime)';
+        err.textContent = 'Account created! Check your email inbox to confirm, then sign in.';
       }
-      setSession(rec.user, !!fd.remember);
+    } else {
+      submitBtn.disabled = true; submitBtn.textContent = 'Signing in…';
+      const { data, error } = await sb.auth.signInWithPassword({ email, password: pw });
+      submitBtn.disabled = false; submitBtn.textContent = 'Sign in';
+      if (error) { err.textContent = error.message || 'Invalid email or password.'; return; }
       toast('Signed in');
-      enterApp(rec.user);
+      await enterApp(data.session);
     }
   };
 }
@@ -1175,53 +1189,36 @@ function renderForgot() {
       '<div class="auth-head">' +
         LOGO +
         '<h1>Reset password</h1>' +
-        '<small>Enter your username and recovery PIN/phrase to set a new password.</small>' +
+        '<small>Enter your email and we will send you a password reset link.</small>' +
       '</div>' +
       '<form class="auth-form" id="recForm">' +
-        '<label>Username or Email<input type="text" name="user" required autocomplete="username" placeholder="Your username"></label>' +
-        '<label>Recovery PIN / Phrase<input type="text" name="rec" placeholder="Leave blank if resetting login"></label>' +
-        '<label>New Password<input type="password" name="n1" required minlength="4" autocomplete="new-password" placeholder="New password"></label>' +
-        '<label>Confirm New Password<input type="password" name="n2" required minlength="4" autocomplete="new-password" placeholder="Confirm new password"></label>' +
+        '<label>Email<input type="email" name="email" required autocomplete="email" placeholder="you@example.com"></label>' +
         '<div class="error" id="recErr" role="alert"></div>' +
-        '<button type="submit" class="btn primary" style="width:100%;min-height:44px">Update password</button>' +
+        '<button type="submit" id="recBtn" class="btn primary" style="width:100%;min-height:44px">Send reset link</button>' +
       '</form>' +
-      '<div style="display:grid;gap:10px;border-top:1px solid var(--line);padding-top:14px">' +
-        '<small style="text-align:center">No PIN set? You can reset your login without losing saved income data.</small>' +
-        '<button type="button" class="btn outline" id="backLoginBtn" style="width:100%">Back to sign in</button>' +
-      '</div>' +
+      '<button type="button" class="btn outline" id="backLoginBtn" style="width:100%">Back to sign in</button>' +
     '</div>';
 
   $('#backLoginBtn').onclick = () => renderAuth('signin');
   $('#recForm').onsubmit = async e => {
     e.preventDefault();
-    const fd = Object.fromEntries(new FormData(e.currentTarget));
     const err = $('#recErr');
-    const uKey = (fd.user || '').trim().toLowerCase();
-    const all = getUsers();
-    const acc = all[uKey];
-    if (!acc) { err.textContent = 'Account not found on this browser.'; return; }
-    if (acc.recoveryHash) {
-      const recRaw = (fd.rec || '').trim().toLowerCase();
-      if (!recRaw || (await hashPw('rec:' + recRaw)) !== acc.recoveryHash) {
-        err.textContent = 'Incorrect recovery PIN or phrase.';
-        return;
-      }
-    }
-    if ((fd.n1 || '').length < 4) { err.textContent = 'Password must be at least 4 characters.'; return; }
-    if (fd.n1 !== fd.n2) { err.textContent = 'Passwords do not match.'; return; }
-    acc.hash = await hashPw(fd.n1);
-    saveUsers(all);
-    setSession(acc.user, true);
-    toast('Password updated');
-    enterApp(acc.user);
+    const b = $('#recBtn');
+    const email = (new FormData(e.currentTarget).get('email') || '').trim().toLowerCase();
+    if (!sb) { err.textContent = 'Supabase is offline.'; return; }
+    b.disabled = true; b.textContent = 'Sending…';
+    const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo: location.origin + location.pathname });
+    b.disabled = false; b.textContent = 'Send reset link';
+    if (error) { err.style.color = 'var(--red)'; err.textContent = error.message; return; }
+    err.style.color = 'var(--lime)';
+    err.textContent = 'Reset link sent! Check your email inbox.';
   };
 }
 function openChangePw() {
   openModal('Change Login Password',
     '<form class="form" id="pwForm">' +
-      '<label class="full">Current Password<input type="password" name="old" required autocomplete="current-password"></label>' +
-      '<label>New Password<input type="password" name="n1" required minlength="4" autocomplete="new-password"></label>' +
-      '<label>Confirm New Password<input type="password" name="n2" required minlength="4" autocomplete="new-password"></label>' +
+      '<label>New Password<input type="password" name="n1" required minlength="6" autocomplete="new-password" placeholder="At least 6 characters"></label>' +
+      '<label>Confirm New Password<input type="password" name="n2" required minlength="6" autocomplete="new-password"></label>' +
       '<div class="error full" id="pwErr"></div>' +
       '<button type="submit" class="btn primary full" style="margin-top:4px">Update password</button>' +
     '</form>'
@@ -1229,20 +1226,30 @@ function openChangePw() {
   $('#pwForm').onsubmit = async e => {
     e.preventDefault();
     const fd = Object.fromEntries(new FormData(e.currentTarget));
-    const all = getUsers();
-    const acc = all[activeUserKey];
-    const oldH = await hashPw(fd.old || '');
-    if (!acc || oldH !== acc.hash) { $('#pwErr').textContent = 'Current password is incorrect.'; return; }
-    if (fd.n1 !== fd.n2) { $('#pwErr').textContent = 'New passwords do not match.'; return; }
-    acc.hash = await hashPw(fd.n1);
-    saveUsers(all);
+    if (fd.n1.length < 6) { $('#pwErr').textContent = 'Password must be at least 6 characters.'; return; }
+    if (fd.n1 !== fd.n2) { $('#pwErr').textContent = 'Passwords do not match.'; return; }
+    const { error } = await sb.auth.updateUser({ password: fd.n1 });
+    if (error) { $('#pwErr').textContent = error.message; return; }
     modal.close();
     toast('Password updated');
   };
 }
 
-if (isLoggedIn()) enterApp(getSessionUser());
-else renderAuth();
+(async function boot() {
+  if (sb) {
+    sb.auth.onAuthStateChange((event, session) => {
+      if (event === 'PASSWORD_RECOVERY' && session) {
+        enterApp(session).then(() => openChangePw());
+      }
+    });
+    const { data } = await sb.auth.getSession();
+    if (data && data.session) {
+      await enterApp(data.session);
+      return;
+    }
+  }
+  renderAuth('signin');
+})();
 </script>
 </body>
 </html>
